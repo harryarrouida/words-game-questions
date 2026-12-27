@@ -28,19 +28,24 @@ class FakeModels:
     def __init__(self):
         self.count = 0
         self.checks = 0
+        self.meanings = {}
 
     def next(self):
         self.count += 1
         return self.count
 
-    def __call__(self, model, prompt, schema):
-        assert (model == update.WRITER) == prompt.startswith("Write")
+    def __call__(self, prompt, schema):
         if prompt.startswith("Write 20 English"):
-            return [self.word() for _ in range(12)]
-        if prompt.startswith("Check these vocabulary"):
+            return [self.remember(self.word()) for _ in range(12)]
+        if prompt.startswith("Translate these"):
             numbers = re.findall(r"^(\d+)\. (\w+)", prompt, re.M)
             return [
-                {"number": int(n), "correct": w not in self.bad, "synonyms": self.close.get(w, [])}
+                {
+                    "number": int(n),
+                    "usual": True,
+                    "meanings": ["آخر"] if w in self.bad else ["آخر", self.meanings[w]],
+                    "synonyms": self.close.get(w, []),
+                }
                 for n, w in numbers
             ]
         if prompt.startswith("Write 16 short"):
@@ -53,11 +58,15 @@ class FakeModels:
             self.assertNoAnswer(text)
             fits = ["right"] + (["wrongone"] if (self.checks, int(number)) in self.ambiguous else [])
             verdicts.append(
-                {"number": int(number), "fits": fits, "natural": True, "translation": True}
+                {"number": int(number), "fits": fits, "translation": "", "mistakes": self.mistakes.get((self.checks, int(number)), [])}
             )
         return verdicts
 
-    bad, close, ambiguous = (), {}, ()
+    bad, close, ambiguous, mistakes = (), {}, (), {}
+
+    def remember(self, word):
+        self.meanings[word["english"]] = word["arabic"]
+        return word
 
     def assertNoAnswer(self, text):
         assert "[" not in text
@@ -75,7 +84,11 @@ class FakeModels:
 
 
 EMPTY = {"words": [], "similar": [], "phrases": [], "sentences": []}
-BUILT_IN = {"words": [["father", "أب", "noun"]], "prompts": ["make a mistake"]}
+BUILT_IN = {"words": [["father", "أب", "noun"]], "phrases": [{"text": "[make] a mistake", "kind": "v", "wrong": ["do", "take", "give"]}],
+    "sentences": [
+        {"text": "He [is] here.", "kind": "v", "wrong": ["are", "am", "be"], "group": 1}
+    ],
+}
 
 
 class UpdateTest(unittest.TestCase):
@@ -112,17 +125,18 @@ class UpdateTest(unittest.TestCase):
         self.assertFalse(names & {"father", "dad", word(1)})
         self.assertEqual(data["similar"], [[word(2), *sorted([word(3), "father"])]])
 
-    def test_questions_with_two_right_answers_are_dropped(self):
+    def test_questions_with_two_right_answers_or_mistakes_are_dropped(self):
         # A phrase, then two sentences of the first group, which ends the group.
         self.models.ambiguous = ((1, 0), (2, 0), (2, 1))
+        self.models.mistakes = {(3, 0): ["spelling"]}
         data = update.update(EMPTY, BUILT_IN, 1000)
         self.assertEqual(len(data["phrases"]), 15)
-        self.assertEqual(len(data["sentences"]), 15)
+        self.assertEqual(len(data["sentences"]), 14)
 
     def test_missing_answers_only_shrink_the_batch(self):
         real = self.models
-        silent = lambda model, prompt, schema: (
-            None if prompt.startswith(("Write 16", "Check these")) else real(model, prompt, schema)
+        silent = lambda prompt, schema: (
+            None if prompt.startswith(("Write 16", "Translate these")) else real(prompt, schema)
         )
         with mock.patch.object(update, "ask", silent):
             data = update.update(EMPTY, BUILT_IN, 1000)
