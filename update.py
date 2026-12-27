@@ -126,7 +126,7 @@ def write_words(topic, kind, examples):
 - One short Arabic meaning each: the most usual one, one or two words, with no
   brackets, slashes or explanations. Nouns singular and without ال.
 - No two words may have the same or nearly the same meaning.
-- Use the same style as these: {examples}""",
+- Use the same style as these: {"; ".join(f"{e} = {a}" for e, a in examples)}""",
         list_of(object_of(english=TEXT, arabic=TEXT)),
     )
     return [
@@ -142,6 +142,7 @@ def write_words(topic, kind, examples):
 
 def check_words(words, existing, examples):
     """Keeps correct new words. Returns them with the words they are close to."""
+    examples = "، ".join(examples)
     english = {word["english"] for word in existing}
     meanings = {plain(word["arabic"]) for word in existing}
     fresh = []
@@ -170,8 +171,9 @@ def check_words(words, existing, examples):
 For every number, give:
 - usual: true only if the English word is spelled correctly, is commonly used as
   that kind of word, and suits children.
-- meanings: its one to four most usual Arabic meanings as that kind of word, in
-  the same style as: {examples}
+- meanings: its one to four most usual Arabic meanings as that kind of word.
+  Arabic only, each one or two words, without tashkeel, in the same form as
+  these: {examples}
 - synonyms: up to six other English words, single words only, that could have
   one of those Arabic meanings. Include any from the list above.""",
         list_of(
@@ -233,16 +235,17 @@ GAP_RULES = """For each one:
 - text: the full text, with square brackets around the one missing word, such as
   "She is good [at] drawing."
 - kind: n for a noun, v for a verb, a for an adjective, f for any other word.
-- wrong: 4 single English words that learners confuse with the answer, but that
-  are clearly wrong in this gap. The text must have only one right answer, so
-  add context if another word would also fit."""
+- wrong: 8 single English words that learners confuse with the answer, but that
+  are clearly wrong in this gap. Choose them so that grammar, a fixed expression
+  or the rest of the text rules them out. In "she sat on the [chair]", "bed" is
+  not wrong, so that would be a bad question."""
 
 
 def write_phrases(topics, examples):
     return ask(
         f"""Write 16 short everyday English phrases of 3 to 7 words, each with one word
 missing. Some can be about {", ".join(topics)}. Test collocations, prepositions and phrasal
-verbs. Phrases have no capital letter at the start and no full stop.
+verbs, and leave out words that could simply be swapped for many others. Phrases have no capital letter at the start and no full stop.
 
 {GAP_RULES}
 
@@ -254,7 +257,7 @@ Good examples:
 
 def write_sentences(topic, examples):
     return ask(
-        f"""Write 6 English sentences of 5 to 12 words, each with one word missing, about
+        f"""Write 8 English sentences of 5 to 12 words, each with one word missing, about
 this topic: {topic}. They describe different things about it, so that their
 meanings are easy to confuse but clearly different. Sentences start with a
 capital letter and end with a full stop.
@@ -304,7 +307,10 @@ def read_gap(item, used, longest):
 
 
 def check_gaps(items):
-    """Keeps the ones that get the right answer from a model that isn't told it."""
+    """Asks a model that isn't told the answers, and drops what it disagrees with.
+
+    A wrong choice that would fit is left out, if enough others remain.
+    """
     if not items:
         return []
     lines = []
@@ -326,7 +332,8 @@ For every number, give:
 - translation: your own best Arabic translation of the completed text.
 - mistakes: everything wrong with the completed English text or the given
   Arabic, such as grammar, unnatural wording, a wrong or missing word, spelling,
-  or Arabic that is not a full sentence. Empty if a teacher would change nothing.""",
+  or Arabic that is not a full sentence. Leave out missing tashkeel, spaces and
+  anything about the other choices. Empty if a teacher would change nothing.""",
         list_of(
             object_of(
                 number=NUMBER,
@@ -336,16 +343,17 @@ For every number, give:
             )
         ),
     )
-    good = set()
+    good = {}
     for verdict in verdicts or []:
         if not 0 <= verdict["number"] < len(items):
             continue
         item = items[verdict["number"]]
-        if verdict["fits"] == [item["answer"]] and not verdict["mistakes"]:
-            good.add(verdict["number"])
+        close = [word for word in item["close"] if word not in verdict["fits"]]
+        if item["answer"] in verdict["fits"] and len(close) >= 3 and not verdict["mistakes"]:
+            good[verdict["number"]] = {**item, "close": close[:4]}
         else:
             print(f"Dropped {item}: {verdict['fits']} {verdict['mistakes']}")
-    return [item for i, item in enumerate(items) if i in good]
+    return [good[number] for number in sorted(good)]
 
 
 # --- Everything together -----------------------------------------------------
@@ -394,11 +402,9 @@ def update(data, built_in, now):
     words, similar = [], []
     for topic, kind in zip(topics[:4], KINDS):
         same_kind = [word for word in built_in["words"] if word[2] == kind]
-        examples = "; ".join(
-            f"{english} = {arabic}" for english, arabic, _ in sample(same_kind, 8)
-        )
+        examples = [word[:2] for word in sample(same_kind, 8)]
         good, close = check_words(
-            write_words(topic, kind, examples), existing + words, examples
+            write_words(topic, kind, examples), existing + words, [arabic for _, arabic in examples]
         )
         words += good
         similar += close
