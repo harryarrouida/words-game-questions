@@ -122,7 +122,9 @@ def write_words(topic, kind, examples):
 
 - Choose words for learners at levels A2 to C1, and leave out the ten most
   obvious ones, because the players know them.
-- One English word each, in lower case. Verbs in their base form.
+- One English word each, in lower case, that has its own entry in a learner's
+  dictionary. Verbs in their base form. No adjectives made from verbs, such as
+  "bouncing".
 - One short Arabic meaning each: the most usual one, one or two words, with no
   brackets, slashes or explanations. Nouns singular and without ال.
 - No two words may have the same or nearly the same meaning.
@@ -171,7 +173,7 @@ def check_words(words, existing, examples):
 For every number, give:
 - usual: true only if the English word is spelled correctly, is commonly used as
   that kind of word, and suits children.
-- meanings: its one to four most usual Arabic meanings as that kind of word.
+- meanings: its one to three most usual Arabic meanings as that kind of word.
   Arabic only, each one or two words, without tashkeel, in the same form as
   these: {examples}
 - synonyms: up to six other English words, single words only, that could have
@@ -235,17 +237,24 @@ GAP_RULES = """For each one:
 - text: the full text, with square brackets around the one missing word, such as
   "She is good [at] drawing."
 - kind: n for a noun, v for a verb, a for an adjective, f for any other word.
-- wrong: 8 single English words that learners confuse with the answer, but that
-  are clearly wrong in this gap. Choose them so that grammar, a fixed expression
-  or the rest of the text rules them out. In "she sat on the [chair]", "bed" is
-  not wrong, so that would be a bad question."""
+- wrong: 8 single English words of the same kind that learners confuse with the
+  answer, but that are clearly wrong in this gap.
+
+Someone who has never seen the text must be able to work out the answer. So the
+gap needs one of these:
+- A fixed combination: "[make] a mistake", "good [at] maths", "[heavy] rain".
+- A phrasal verb: "[turn] off the light before you go".
+- A meaning that the rest of the text gives away: "the [heir] who inherits the
+  castle", "She was so [thirsty] that she drank three glasses of water."
+Never leave out a thing, place or tool that others could replace. "The cat sat on
+the [chair]" and "he tightened the bolt with a [wrench]" are bad questions."""
 
 
 def write_phrases(topics, examples):
     return ask(
         f"""Write 16 short everyday English phrases of 3 to 7 words, each with one word
-missing. Some can be about {", ".join(topics)}. Test collocations, prepositions and phrasal
-verbs, and leave out words that could simply be swapped for many others. Phrases have no capital letter at the start and no full stop.
+missing. Some can be about {", ".join(topics)}. They are parts of
+sentences, so they have no capital letter at the start and no full stop.
 
 {GAP_RULES}
 
@@ -307,6 +316,13 @@ def read_gap(item, used, longest):
 
 
 def check_gaps(items):
+    """Checks twice, because one look misses some choices that would fit."""
+    for _ in range(2):
+        items = drop_unclear(items)
+    return [{**item, "close": item["close"][:4]} for item in items]
+
+
+def drop_unclear(items):
     """Asks a model that isn't told the answers, and drops what it disagrees with.
 
     A wrong choice that would fit is left out, if enough others remain.
@@ -327,12 +343,14 @@ def check_gaps(items):
         + """
 
 For every number, give:
-- fits: every choice that a careful native speaker could accept in the gap, not
-  only the best one. Copy the choices exactly. Empty if none is right.
+- fits: try every choice in the gap, one by one, and list all that give correct
+  English with a possible meaning, even if another choice is likelier. Copy them
+  exactly. Empty if none is right.
 - translation: your own best Arabic translation of the completed text.
 - mistakes: everything wrong with the completed English text or the given
   Arabic, such as grammar, unnatural wording, a wrong or missing word, spelling,
-  or Arabic that is not a full sentence. Leave out missing tashkeel, spaces and
+  or Arabic that is not a full sentence. Texts that start with a small letter are
+  only parts of sentences, which is fine. Leave out missing tashkeel, spaces and
   anything about the other choices. Empty if a teacher would change nothing.""",
         list_of(
             object_of(
@@ -350,7 +368,7 @@ For every number, give:
         item = items[verdict["number"]]
         close = [word for word in item["close"] if word not in verdict["fits"]]
         if item["answer"] in verdict["fits"] and len(close) >= 3 and not verdict["mistakes"]:
-            good[verdict["number"]] = {**item, "close": close[:4]}
+            good[verdict["number"]] = {**item, "close": close}
         else:
             print(f"Dropped {item}: {verdict['fits']} {verdict['mistakes']}")
     return [good[number] for number in sorted(good)]

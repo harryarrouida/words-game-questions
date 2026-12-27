@@ -136,8 +136,8 @@ class UpdateTest(unittest.TestCase):
 
     def test_questions_with_two_right_answers_or_mistakes_are_dropped(self):
         # A phrase, then two sentences of the first group, which ends the group.
-        self.models.ambiguous = ((1, 0), (2, 0), (2, 1))
-        self.models.mistakes = {(3, 0): ["spelling"]}
+        self.models.ambiguous = ((1, 0), (3, 0), (3, 1))
+        self.models.mistakes = {(5, 0): ["spelling"]}
         data = update.update(EMPTY, BUILT_IN, 1000)
         self.assertEqual(len(data["phrases"]), 15)
         self.assertEqual(len(data["sentences"]), 14)
