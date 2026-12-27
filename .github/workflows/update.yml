@@ -3,7 +3,7 @@ name: Write new questions
 on:
   schedule:
     # Four times a day, which stays inside Groq's free daily allowance.
-    - cron: "17 1,7,13,19 * * *"
+    - cron: "17 3,11,19 * * *"
   workflow_dispatch:
   push:
     branches: [main]
