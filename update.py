@@ -1,4 +1,4 @@
-"""Asks Gemini for new questions, checks them, and adds them to questions.json.
+"""Asks AI models on Groq for new questions, checks them, and adds them to questions.json.
 
 The app downloads questions.json. Everything that does not pass every check is
 dropped, because nobody reads these questions before players see them.
@@ -17,9 +17,15 @@ from pathlib import Path
 HERE = Path(__file__).parent
 OUTPUT = HERE / "questions.json"
 
-# The best free model first, then ones with a larger daily allowance.
-MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
-API = os.environ.get("GEMINI_API", "https://generativelanguage.googleapis.com")
+# One model writes and another checks, so that they do not share mistakes. Each
+# stands in for the other when it is not available.
+WRITER, CHECKER = "qwen/qwen3.8-27b", "openai/gpt-oss-120b"
+API = os.environ.get("GROQ_API", "https://api.groq.com/openai/v1/chat/completions")
+
+# The free plan allows 8,000 tokens a minute for each model, and 100 requests
+# and 200,000 tokens a day. That is why requests are small and far apart.
+MAX_TOKENS = 4500
+PAUSE = float(os.environ.get("PAUSE_SECONDS", "35"))
 
 # The app keeps its built-in list too, so only the newest are worth carrying.
 MAX_WORDS, MAX_PHRASES, MAX_SENTENCES = 2400, 800, 800
@@ -34,49 +40,60 @@ children: no violence, romance, alcohol, gambling, politics or religion, and no
 real people or brands."""
 
 
-# --- Asking Gemini -----------------------------------------------------------
+# --- Asking the models --------------------------------------------------------
 
 
-def ask(prompt, schema):
+def ask(model, prompt, schema):
+    """The model's answer, or None if neither model gave a usable one."""
+    for name in [model, CHECKER if model == WRITER else WRITER]:
+        for attempt in range(3):
+            time.sleep(PAUSE)
+            try:
+                return send(name, prompt, schema)
+            except urllib.error.HTTPError as error:
+                detail = " ".join(error.read().decode(errors="replace").split())[:300]
+                print(f"{name}: HTTP {error.code} {detail}")
+                if error.code in (401, 403):
+                    sys.exit("Groq refused the key")
+                wait = float(error.headers.get("retry-after") or 0)
+                if error.code == 429 and wait > 120:
+                    break  # Used up for today.
+                time.sleep(min(wait, 120) if PAUSE else 0)
+            except (OSError, KeyError, IndexError, ValueError) as error:
+                print(f"{name}: {error!r}")
+    return None
+
+
+def send(model, prompt, schema):
     body = {
-        "systemInstruction": {"parts": [{"text": RULES}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseJsonSchema": schema,
+        "model": model,
+        "messages": [
+            {"role": "system", "content": RULES},
+            {"role": "user", "content": prompt},
+        ],
+        "max_completion_tokens": MAX_TOKENS,
+        "reasoning_effort": "low" if model.startswith("openai/") else "none",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": True,
+                "schema": object_of(items=schema),
+            },
         },
     }
-    problem = "no model answered"
-    for model in MODELS:
-        for attempt in range(2):
-            request = urllib.request.Request(
-                f"{API}/v1beta/models/{model}:generateContent",
-                json.dumps(body).encode(),
-                {
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": os.environ["GEMINI_API_KEY"],
-                },
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=180) as response:
-                    reply = json.load(response)
-                parts = reply["candidates"][0]["content"]["parts"]
-                text = "".join(
-                    part.get("text", "") for part in parts if not part.get("thought")
-                )
-                return json.loads(text)
-            except urllib.error.HTTPError as error:
-                detail = error.read().decode(errors="replace")[:300]
-                problem = f"{model}: HTTP {error.code} {detail}"
-                if error.code in (400, 401, 403) and "API key" in detail:
-                    sys.exit(f"The Gemini key was refused. {problem}")
-                if error.code < 500:
-                    break  # Used up or not offered, so try the next model.
-            except (OSError, KeyError, IndexError, ValueError) as error:
-                problem = f"{model}: {error!r}"
-            print(problem)
-            time.sleep(float(os.environ.get("RETRY_SECONDS", "20")))
-    sys.exit(f"Gemini gave no usable answer. {problem}")
+    request = urllib.request.Request(
+        API,
+        json.dumps(body).encode(),
+        {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.environ['GROQ_API_KEY']}",
+            "User-Agent": "words-game-questions",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        reply = json.load(response)
+    return json.loads(reply["choices"][0]["message"]["content"])["items"]
 
 
 def object_of(**properties):
@@ -84,6 +101,7 @@ def object_of(**properties):
         "type": "object",
         "properties": properties,
         "required": list(properties),
+        "additionalProperties": False,
     }
 
 
@@ -99,43 +117,29 @@ NUMBER = {"type": "integer"}
 # --- Words -------------------------------------------------------------------
 
 
-def write_words(topics, known):
-    wanted = "\n".join(
-        f"{i}. {kind}s about {topic}" for i, (topic, kind) in enumerate(topics)
-    )
-    groups = ask(
-        f"""For each numbered set, write 12 English words and the Arabic meaning of each.
+def write_words(topic, kind):
+    words = ask(
+        WRITER,
+        f"""Write 20 English {kind}s about this topic, with the Arabic meaning of each: {topic}.
 
-{wanted}
-
-- Mix common words with less common ones that are worth learning.
+- Choose words for learners at levels A2 to C1, and leave out the ten most
+  obvious ones, because the players know them.
 - One English word each, in lower case. Verbs in their base form.
 - One short Arabic meaning each: the most usual one, one or two words, with no
   brackets, slashes or explanations. Verbs in the third person masculine
   singular present, such as يكتب. Nouns singular and without ال.
-- Within a set, no two words may have the same or nearly the same meaning.
-- Do not use any of these words: {", ".join(sorted(known))}""",
-        list_of(
-            object_of(
-                set=NUMBER, words=list_of(object_of(english=TEXT, arabic=TEXT))
-            )
-        ),
+- No two words may have the same or nearly the same meaning.""",
+        list_of(object_of(english=TEXT, arabic=TEXT)),
     )
-    words = []
-    for group in groups:
-        if not 0 <= group["set"] < len(topics):
-            continue
-        topic, kind = topics[group["set"]]
-        for word in group["words"]:
-            words.append(
-                {
-                    "english": word["english"].strip().lower(),
-                    "arabic": word["arabic"].strip(),
-                    "partOfSpeech": kind,
-                    "topic": topic,
-                }
-            )
-    return words
+    return [
+        {
+            "english": word["english"].strip().lower(),
+            "arabic": word["arabic"].strip(),
+            "partOfSpeech": kind,
+            "topic": topic,
+        }
+        for word in words or []
+    ]
 
 
 def check_words(words, existing):
@@ -161,6 +165,7 @@ def check_words(words, existing):
         for i, word in enumerate(fresh)
     )
     verdicts = ask(
+        CHECKER,
         f"""Check these vocabulary questions as a strict English and Arabic teacher.
 
 {lines}
@@ -169,21 +174,19 @@ For every number, say:
 - correct: true only if the English word exists, is spelled correctly, is that
   kind of word, suits children, and the Arabic is a correct, usual and
   correctly spelled meaning of it.
-- close: every other word, from the list above or the list below, whose Arabic
-  meaning could also be accepted as a meaning of this word. Usually none.
-
-Other words: {", ".join(sorted({word["english"] for word in existing}))}""",
-        list_of(object_of(number=NUMBER, correct=YES_OR_NO, close=list_of(TEXT))),
+- synonyms: up to six other English words, single words only, that could have
+  that same Arabic meaning. Include any from the list above.""",
+        list_of(object_of(number=NUMBER, correct=YES_OR_NO, synonyms=list_of(TEXT))),
     )
     good, similar = [], []
     seen = set()
-    for verdict in verdicts:
+    for verdict in verdicts or []:
         number = verdict["number"]
         if not verdict["correct"] or number in seen or not 0 <= number < len(fresh):
             continue
         seen.add(number)
         word = fresh[number]
-        close = {other.lower() for other in verdict["close"]} & english
+        close = {other.lower() for other in verdict["synonyms"]} & english
         close.discard(word["english"])
         good.append(word)
         if close:
@@ -218,30 +221,38 @@ def near(word, similar):
 # --- Phrases and sentences ---------------------------------------------------
 
 
-def write_gaps(phrase_topics, sentence_topics):
-    return ask(
-        f"""Write questions where one English word is missing.
-
-phrases: 16 short everyday phrases of 3 to 7 words, about {", ".join(phrase_topics)}.
-Test collocations, prepositions and phrasal verbs.
-
-sentence groups: one group for each of these topics: {"; ".join(sentence_topics)}.
-Each group has 5 sentences of 5 to 12 words that describe different things about
-the topic, so that their Arabic meanings are easy to confuse but clearly different.
-Give the full Arabic meaning of each sentence.
-
-For every phrase and sentence:
+GAP_RULES = """For each one:
 - text: the full text, with square brackets around the one missing word, such as
   "She is good [at] drawing."
 - kind: n for a noun, v for a verb, a for an adjective, f for any other word.
 - wrong: 4 single English words that learners confuse with the answer, but that
   are clearly wrong in this gap. The text must have only one right answer, so
-  add context if another word would also fit.
-- Sentences start with a capital letter and end with a full stop. Phrases do not.""",
-        object_of(
-            phrases=list_of(object_of(**GAP)),
-            groups=list_of(list_of(object_of(**GAP, arabic=TEXT))),
-        ),
+  add context if another word would also fit."""
+
+
+def write_phrases(topics):
+    return ask(
+        WRITER,
+        f"""Write 16 short everyday English phrases of 3 to 7 words, each with one word
+missing, about {", ".join(topics)}. Test collocations, prepositions and phrasal
+verbs. Phrases have no capital letter at the start and no full stop.
+
+{GAP_RULES}""",
+        list_of(object_of(**GAP)),
+    )
+
+
+def write_sentences(topic):
+    return ask(
+        WRITER,
+        f"""Write 6 English sentences of 5 to 12 words, each with one word missing, about
+this topic: {topic}. They describe different things about it, so that their
+meanings are easy to confuse but clearly different. Sentences start with a
+capital letter and end with a full stop.
+
+{GAP_RULES}
+- arabic: the full Arabic meaning of the sentence, with the missing word included.""",
+        list_of(object_of(**GAP, arabic=TEXT)),
     )
 
 
@@ -279,11 +290,10 @@ def read_gap(item, used, longest):
     }
 
 
-def check_gaps(phrases, groups):
-    """Has Gemini answer every question without being told the right answer."""
-    items = phrases + [item for group in groups for item in group]
+def check_gaps(items):
+    """Keeps the ones that another model answers without knowing the answer."""
     if not items:
-        return [], []
+        return []
     lines = []
     for i, item in enumerate(items):
         choices = [item["answer"], *item["close"]]
@@ -293,6 +303,7 @@ def check_gaps(phrases, groups):
             line += f"  Arabic: {item['arabic']}"
         lines.append(line)
     verdicts = ask(
+        CHECKER,
         "Answer these questions as a strict English and Arabic teacher.\n\n"
         + "\n".join(lines)
         + """
@@ -315,19 +326,13 @@ For every number, say:
     )
     good = {
         verdict["number"]
-        for verdict in verdicts
+        for verdict in verdicts or []
         if verdict["natural"]
         and verdict["translation"]
         and 0 <= verdict["number"] < len(items)
         and verdict["fits"] == [items[verdict["number"]]["answer"]]
     }
-    passed = [item for i, item in enumerate(items) if i in good]
-    kept = [[item for item in group if item in passed] for group in groups]
-    # A sentence takes its wrong meanings from the rest of its group.
-    return (
-        [item for item in phrases if item in passed],
-        [group for group in kept if len(group) >= 4],
-    )
+    return [item for i, item in enumerate(items) if i in good]
 
 
 # --- Everything together -----------------------------------------------------
@@ -355,35 +360,40 @@ def newest(items, count, group):
 
 
 def update(data, built_in, now):
-    built_in_words = [
+    existing = [
         {"english": english, "arabic": arabic} for english, arabic, _ in built_in["words"]
-    ]
-    existing = built_in_words + data["words"]
+    ] + data["words"]
     topics = (HERE / "topics.txt").read_text().split("\n")
     topics = random.sample([topic for topic in topics if topic], 11)
 
-    sets = list(zip(topics[:4], KINDS))
-    known = {word["english"] for word in existing}
-    words, similar = check_words(write_words(sets, known), existing)
+    words, similar = [], []
+    for topic, kind in zip(topics[:4], KINDS):
+        good, close = check_words(write_words(topic, kind), existing + words)
+        words += good
+        similar += close
 
     used = {prompt.lower() for prompt in built_in["prompts"]}
     used |= {
         item["prompt"].replace("___", item["answer"]).lower()
         for item in data["phrases"] + data["sentences"]
     }
-    written = write_gaps(topics[4:7], topics[7:])
-    phrases = [read_gap(item, used, 60) for item in written["phrases"]]
+    written = write_phrases(topics[4:7]) or []
+    phrases = [read_gap(item, used, 60) for item in written]
+    phrases = check_gaps([item for item in phrases if item])
+
     groups = []
-    for group in written["groups"]:
+    for topic in topics[7:]:
         sentences = []
-        for item in group:
+        for item in write_sentences(topic) or []:
             arabic = item["arabic"].strip()
             sentence = read_gap(item, used, 90)
             others = {plain(other["arabic"]) for other in sentences}
             if sentence and is_arabic(arabic, 110) and plain(arabic) not in others:
                 sentences.append(sentence | {"arabic": arabic})
-        groups.append(sentences)
-    phrases, groups = check_gaps([item for item in phrases if item], groups)
+        sentences = check_gaps(sentences)
+        # A sentence takes its wrong meanings from the rest of its group.
+        if len(sentences) >= 4:
+            groups.append(sentences)
 
     for word in words:
         # Its own topic, apart from the built-in ones that this list can't see.

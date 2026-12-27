@@ -1,4 +1,4 @@
-"""Runs a whole update against a stand-in for Gemini."""
+"""Runs a whole update against stand-ins for the AI models."""
 
 import json
 import random
@@ -22,37 +22,36 @@ def arabic(i):
     return "".join(LETTERS[i // len(LETTERS) ** n % len(LETTERS)] for n in range(3)) + "ون"
 
 
-class FakeGemini:
+class FakeModels:
     """Writes correct questions, apart from the ones listed in the tests."""
 
     def __init__(self):
         self.count = 0
+        self.checks = 0
 
     def next(self):
         self.count += 1
         return self.count
 
-    def __call__(self, prompt, schema):
-        if prompt.startswith("For each numbered set"):
-            return [{"set": s, "words": [self.word() for _ in range(12)]} for s in range(4)]
+    def __call__(self, model, prompt, schema):
+        assert (model == update.WRITER) == prompt.startswith("Write")
+        if prompt.startswith("Write 20 English"):
+            return [self.word() for _ in range(12)]
         if prompt.startswith("Check these vocabulary"):
             numbers = re.findall(r"^(\d+)\. (\w+)", prompt, re.M)
             return [
-                {"number": int(n), "correct": w not in self.bad, "close": self.close.get(w, [])}
+                {"number": int(n), "correct": w not in self.bad, "synonyms": self.close.get(w, [])}
                 for n, w in numbers
             ]
-        if prompt.startswith("Write questions where"):
-            return {
-                "phrases": [self.gap("phrase") for _ in range(16)],
-                "groups": [
-                    [self.gap("Sentence") | {"arabic": arabic(self.next())} for _ in range(5)]
-                    for _ in range(4)
-                ],
-            }
+        if prompt.startswith("Write 16 short"):
+            return [self.gap("phrase") for _ in range(16)]
+        if prompt.startswith("Write 6 English"):
+            return [self.gap("Sentence") | {"arabic": arabic(self.next())} for _ in range(5)]
+        self.checks += 1
         verdicts = []
         for number, text in re.findall(r"^(\d+)\. (.*)$", prompt, re.M):
             self.assertNoAnswer(text)
-            fits = ["right"] + (["wrongone"] if int(number) in self.ambiguous else [])
+            fits = ["right"] + (["wrongone"] if (self.checks, int(number)) in self.ambiguous else [])
             verdicts.append(
                 {"number": int(number), "fits": fits, "natural": True, "translation": True}
             )
@@ -82,8 +81,8 @@ BUILT_IN = {"words": [["father", "أب", "noun"]], "prompts": ["make a mistake"]
 class UpdateTest(unittest.TestCase):
     def setUp(self):
         random.seed(1)
-        self.gemini = FakeGemini()
-        patch = mock.patch.object(update, "ask", self.gemini)
+        self.models = FakeModels()
+        patch = mock.patch.object(update, "ask", self.models)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -99,13 +98,13 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(len({item["group"] for item in again["sentences"]}), 8)
 
     def test_wrong_and_repeated_words_are_dropped(self):
-        self.gemini.bad = [word(1)]
-        self.gemini.close = {word(2): [word(3), "father", "unknown"]}
-        with mock.patch.object(FakeGemini, "word", autospec=True) as make:
+        self.models.bad = [word(1)]
+        self.models.close = {word(2): [word(3), "father", "unknown"]}
+        with mock.patch.object(FakeModels, "word", autospec=True) as make:
             words = iter(
                 [{"english": "father", "arabic": "والد"}, {"english": "dad", "arabic": "الأب"}]
             )
-            real = lambda: {"english": word(i := self.gemini.next()), "arabic": arabic(i)}
+            real = lambda: {"english": word(i := self.models.next()), "arabic": arabic(i)}
             make.side_effect = lambda _: next(words, None) or real()
             data = update.update(EMPTY, BUILT_IN, 1000)
         names = {item["english"] for item in data["words"]}
@@ -115,10 +114,20 @@ class UpdateTest(unittest.TestCase):
 
     def test_questions_with_two_right_answers_are_dropped(self):
         # A phrase, then two sentences of the first group, which ends the group.
-        self.gemini.ambiguous = (0, 16, 17)
+        self.models.ambiguous = ((1, 0), (2, 0), (2, 1))
         data = update.update(EMPTY, BUILT_IN, 1000)
         self.assertEqual(len(data["phrases"]), 15)
         self.assertEqual(len(data["sentences"]), 15)
+
+    def test_missing_answers_only_shrink_the_batch(self):
+        real = self.models
+        silent = lambda model, prompt, schema: (
+            None if prompt.startswith(("Write 16", "Check these")) else real(model, prompt, schema)
+        )
+        with mock.patch.object(update, "ask", silent):
+            data = update.update(EMPTY, BUILT_IN, 1000)
+        self.assertEqual((data["words"], data["phrases"]), ([], []))
+        self.assertEqual(len(data["sentences"]), 20)
 
     def test_small_topics_are_dropped(self):
         words = [{"english": word(i), "topic": "t"} for i in range(4)]

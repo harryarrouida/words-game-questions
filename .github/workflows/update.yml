@@ -2,7 +2,7 @@ name: Write new questions
 
 on:
   schedule:
-    # Four times a day, which stays inside Gemini's free daily allowance.
+    # Four times a day, which stays inside Groq's free daily allowance.
     - cron: "17 1,7,13,19 * * *"
   workflow_dispatch:
   push:
@@ -18,13 +18,13 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - run: python3 -m unittest discover tests
       - run: python3 update.py
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       - name: Publish
         run: |
           git config user.name "github-actions[bot]"
