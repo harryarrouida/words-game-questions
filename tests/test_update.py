@@ -50,7 +50,7 @@ class FakeModels:
             ]
         if prompt.startswith("Write 16 short"):
             return [self.gap("phrase") for _ in range(16)]
-        if prompt.startswith("Write 6 English"):
+        if prompt.startswith("Write 8 English"):
             return [self.gap("Sentence") | {"arabic": arabic(self.next())} for _ in range(5)]
         self.checks += 1
         verdicts = []
@@ -109,6 +109,15 @@ class UpdateTest(unittest.TestCase):
         ids = [item["id"] for item in again["phrases"] + again["sentences"]]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(len({item["group"] for item in again["sentences"]}), 8)
+
+    def test_a_wrong_choice_that_fits_is_left_out(self):
+        self.models.ambiguous = ((1, 0),)
+        item = {"class": "n", "prompt": "a ___", "answer": "right"}
+        close = ["wrongone", "wrongtwo", "wrongthree", "wrongfour", "wrongfive", "wrongsix"]
+        self.assertEqual(
+            update.check_gaps([item | {"close": close}, item | {"close": close}]),
+            [item | {"close": close[1:5]}, item | {"close": close[:4]}],
+        )
 
     def test_wrong_and_repeated_words_are_dropped(self):
         self.models.bad = [word(1)]
